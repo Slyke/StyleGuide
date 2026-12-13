@@ -33,7 +33,7 @@ Use one canonical application version and keep it aligned across the package met
 - Use a short Git hash length that is long enough to be useful in registries. Twelve characters is a practical default: `git rev-parse --short=12 HEAD`.
 - Do not force-move a version tag after it has been deployed. Create a new version instead.
 
-Use the [image publishing skeleton](#image-publishing) to check the release version and Git commit before building or publishing.
+Use the [image publishing prototype](#image-publishing) to check the release version and Git commit before building or publishing.
 
 ## Build Metadata
 
@@ -51,7 +51,7 @@ Recommended JSON shape:
 A robust build-info generator should:
 
 - Use the validated `BUILD_VERSION` and `BUILD_HASH` when supplied.
-- Read `version` from the project metadata for local builds without `BUILD_VERSION`.
+- For local development outside `build.sh`, use project metadata when `BUILD_VERSION` is absent. Release scripts always require an explicit version.
 - Resolve the Git directory even when `.git` is a file that points at a worktree gitdir.
 - Handle detached HEAD by reading the commit directly from `.git/HEAD`.
 - Handle normal branches by following the ref named in `.git/HEAD`.
@@ -323,71 +323,114 @@ Use the same build-info loader as startup diagnostics. Each call gets one correl
 
 ## Image Publishing
 
-When writing a publish script, inspect the project's build files and identify the components versioned together for the requested release. Fill in `check_release_versions` with those paths and adapt the build and publish steps to the artifact.
+### Generate a project-specific `build.sh`
 
-Start the resulting Bash script with a brief troubleshooting comment right after the shebang. Name the project's actual manifest paths, configuration, or commands someone needs to fix common version, build, and publish failures.
+This prototype guides an LLM writing a project's `build.sh`. First inspect the repository's manifests, build commands, Dockerfiles and release artifacts. Keep the generated script small. Include only the tools and steps the project uses. Skip automatic project detection and generic orchestration.
 
-- For Svelte and Node.js, read `version` from the `package.json` files that own the release. Include workspace packages that ship together under that version.
-- For Rust, use [`cargo metadata --no-deps --format-version 1`](https://doc.rust-lang.org/cargo/commands/cargo-metadata.html) and select the package being released. This resolves Cargo workspace inheritance.
-- For mixed projects, check both stacks when they share a release version. For Tauri, resolve the [effective app version](https://v2.tauri.app/reference/config/#version) and use the project's bundling and publishing commands for desktop artifacts.
-- For example, an `mqttctl` web image release can check the workspace, Svelte frontend, and Node API manifests. Include the Rust broker agent and MCP server when releasing their images under the same version.
+- **Single project.** Write one self-contained script. A Node.js service or Svelte app may ship one image. A Tauri app may need only its own bundling and publishing commands. Omit registry and image logic for projects that do not publish images.
+- **Monorepo only.** Give each independently built component a portable, self-contained `build.sh` that runs directly from any working directory. You should be able to copy it into another project and adjust its settings without bringing along a parent script or shared build helpers. Use the component's own build context, manifest checks and image name.
+- **Monorepo root.** Have the root `build.sh` invoke each selected component's `build.sh`. Pass the same resolved `--version` to components released together. Build the monolith at the root only if the project ships one. Use distinct image names for each component and the monolith. Collect confirmed pushes across the whole run for one final summary.
 
-Use a trusted build env file with shell assignments. Run from the repository root and pass the file path as the first argument, or use `./.build.env`. Use this file only on the publishing host. Keep it out of Git and the build context. If it sits inside the context, exclude it in the active ignore file, including a Dockerfile-specific `.dockerignore` or Podman's `.containerignore` where applicable. [Docker build context](https://docs.docker.com/build/concepts/context/#dockerignore-files) · [Podman build context](https://docs.podman.io/en/latest/markdown/podman-build.1.html#files)
+Start each script with a short troubleshooting comment after the shebang. Name the files and commands that help someone correct a version mismatch, build failure or registry login problem. Group editable defaults near the top as commented, generic fallbacks. Keep private domains and account names out of committed scripts and examples.
+
+### Configuration and version
+
+Use only the repository-root `.env` for file-based settings. Locate it from the script's own directory, including when running a component directly. Load it if present and allow the calling environment and script defaults to supply missing settings. Source only trusted, shell-compatible assignments. Add `.env` to `.gitignore` and to the active ignore file for each build context, including any [Dockerfile-specific `.dockerignore`](https://docs.docker.com/build/concepts/context/#dockerignore-files) or [Podman `.containerignore`](https://docs.podman.io/en/latest/markdown/podman-build.1.html#files).
+
+A single-image project's `.env.example` can use these placeholders.
 
 ```env
+BUILD_REGISTRY=docker.io
 BUILD_USERNAME=your-team
 BUILD_APP_NAME=your-service
-BUILD_VERSION=v0.4.2
-BUILDER_BIN=podman # or docker
-# MIRROR_DOMAIN=registry.example.com
+BUILDER_BIN=podman
+# BUILD_VERSION=v0.4.2
+# MIRROR_DOMAIN=mirror.example.com
 # PUSH_TAGS="beta preview"
 ```
 
-Set `MIRROR_DOMAIN` to push the same tags to a mirror after Docker Hub. A failure stops the remaining tags for that destination. The script tries any remaining destination and exits nonzero if any attempt failed. The optional second argument overrides `MIRROR_DOMAIN` for one run. The script keeps the hostname in the publishing shell and uses it for temporary registry tags.
+Require an explicit release version for every `build.sh` invocation. Resolve it in order from `--version TAG`, the caller's `BUILD_VERSION`, then `BUILD_VERSION` in `.env`. Fail before building, tagging or publishing if it is missing. Never infer it from a manifest, Git tag or previous image. Either command below builds and publishes the example image.
 
-Set `BUILD_VERSION` in `.build.env` to the release version, such as `v0.4.2`. The guard rejects the literal value `latest` so moving `:latest` always requires an explicit `PUSH_TAGS=latest`. Use `PUSH_TAGS` for space-separated aliases in addition to the version and commit tags. Request `latest` after verifying a stable `MAJOR.MINOR.PATCH` release, with an optional leading `v`. Keep the comment above the guard in Bash scripts adapted from this example.
+```sh
+./build.sh --version v0.4.2
+BUILD_VERSION=v0.4.2 ./build.sh
+```
 
-Run all version checks before tagging, building, or publishing. Fail on a missing manifest, parse error, missing version, or mismatch. The skeleton ignores an optional leading `v` during comparison and uses `BUILD_VERSION` in image tags. If the release version contains characters such as `+`, adapt the tag to the project's registry convention.
+Use manifests only to validate the supplied version. Check the files that own this release and fail on a missing file, parse error, absent version or mismatch. Ignore an optional leading `v` for comparison and preserve the supplied version in image tags. If a version contains characters such as `+`, apply the project's registry convention before tagging.
+
+- For Node.js or Svelte, check the relevant `package.json` files, including workspace packages released together.
+- For Rust, use [`cargo metadata --no-deps --format-version 1`](https://doc.rust-lang.org/cargo/commands/cargo-metadata.html) to resolve workspace inheritance and select the package being released.
+- For Tauri, check the [effective app version](https://v2.tauri.app/reference/config/#version). Check multiple stacks only when they share a release version.
+
+### Publishing behavior
+
+- Set `BUILD_REGISTRY` to the primary registry host, with an optional port. Publish to `BUILD_REGISTRY/BUILD_USERNAME/BUILD_APP_NAME`. An optional, distinct `MIRROR_DOMAIN` receives the same tags. Keep the mirror hostname on the publishing host and exclude publishing-only settings from runtime containers when sharing `.env` with Compose.
+- Publish the version and version-plus-commit tags, plus any space-separated aliases in `PUSH_TAGS`. Reject `latest` as a release version. Moving `:latest` requires an explicit `PUSH_TAGS=latest` on a verified stable `MAJOR.MINOR.PATCH` release with an optional leading `v`. Keep the guard comment in generated scripts.
+- Validate shared release inputs before starting. If a build fails, skip that image and any dependent work. Continue independent components. During publishing, log each failed tag, push or cleanup and continue with the remaining tags, registries and components. Handle child exit codes explicitly so a failed component cannot terminate the root loop early.
+- Record each successful push immediately, even if removing its temporary mirror tag later fails. Finish with a single list of successful `registry/namespace/image:tag` references or say that none were published. A component run directly prints its own summary. For a monorepo, have children append confirmed references to a per-run results file so the root can include pushes from partially failed components. Exit nonzero after the summary if any operation failed.
+
+### Single-image prototype
+
+This example builds one Node.js image. Replace the manifest check and build command with the project's own steps. Keep the version, registry and reporting behavior for each image it publishes.
 
 ```bash
 #!/usr/bin/env bash
-# Adapt these recovery steps to the project's files and commands.
-# For a version mismatch, align BUILD_VERSION in .build.env with the selected manifests.
-# For build or push failures, check the project's Dockerfile or sign in to the destination registry.
+# Check --version or BUILD_VERSION against package.json if validation fails.
+# For build or push errors, check ./Dockerfile and your login to each registry.
 set -euo pipefail
+
+# Optional local defaults. Uncomment and edit only the settings you need.
+# BUILD_REGISTRY=${BUILD_REGISTRY:-docker.io}
+# BUILD_USERNAME=${BUILD_USERNAME:-your-team}
+# BUILD_APP_NAME=${BUILD_APP_NAME:-your-service}
+# MIRROR_DOMAIN=${MIRROR_DOMAIN-mirror.example.com}
+# PUSH_TAGS=${PUSH_TAGS-beta}
+BUILDER_BIN=${BUILDER_BIN:-podman}
 
 fail() {
   printf '%s\n' "$*" >&2
   exit 1
 }
 
-check_version() {
-  local manifest=$1 actual=$2
-  [[ -n ${actual#v} && ${actual#v} == "${BUILD_VERSION#v}" ]] \
-    || fail "$manifest reports '${actual:-<missing>}', expected '$BUILD_VERSION'"
-}
-
-check_release_versions() {
-  # Parse each selected manifest with the project's tooling and require a version string.
-  # Assign the parsed version to actual, then call check_version "$manifest" "$actual".
-  fail 'Fill in the version checks for this release'
-}
-
-build_env=${1:-.build.env}
-[[ $build_env == /* ]] || build_env="./$build_env"
-[[ -f $build_env ]] || fail "Build env file not found: $build_env"
-source "$build_env"
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+root=$(git rev-parse --show-toplevel)
+caller_version=${BUILD_VERSION:-}
+if [[ -f $root/.env ]]; then
+  source "$root/.env"
+fi
 # Keep the mirror hostname in the publishing shell.
 export -n MIRROR_DOMAIN
 
-: "${BUILD_USERNAME:?Set BUILD_USERNAME in the build env file}"
-: "${BUILD_APP_NAME:?Set BUILD_APP_NAME in the build env file}"
-: "${BUILD_VERSION:?Set BUILD_VERSION in the build env file}"
-BUILDER_BIN=${BUILDER_BIN:-podman}
-check_release_versions
+if (( $# == 2 )) && [[ $1 == --version ]]; then
+  BUILD_VERSION=$2
+elif (( $# == 1 )) && [[ $1 == --version=* ]]; then
+  BUILD_VERSION=${1#*=}
+elif (( $# )); then
+  fail 'Usage: ./build.sh [--version TAG]'
+else
+  BUILD_VERSION=${caller_version:-${BUILD_VERSION:-}}
+fi
+[[ -n $BUILD_VERSION ]] || fail 'Pass --version TAG or set BUILD_VERSION.'
+: "${BUILD_REGISTRY:?Set BUILD_REGISTRY in .env or the environment}"
+: "${BUILD_USERNAME:?Set BUILD_USERNAME in .env or the environment}"
+: "${BUILD_APP_NAME:?Set BUILD_APP_NAME in .env or the environment}"
+
+# Reject the literal value latest so :latest requires an explicit PUSH_TAGS=latest on a stable release.
+[[ $BUILD_VERSION != latest ]] || fail 'Use a release version for BUILD_VERSION'
+tag_pattern='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'
+[[ $BUILD_VERSION =~ $tag_pattern ]] || fail "Invalid release version: $BUILD_VERSION"
+
+# Replace this package.json check with the checks for the selected release.
+actual=$(node -p 'const {version} = require("./package.json"); typeof version === "string" ? version : ""')
+[[ -n ${actual#v} && ${actual#v} == "${BUILD_VERSION#v}" ]] \
+  || fail "package.json reports '${actual:-<missing>}', expected '$BUILD_VERSION'"
 
 GIT_SHA=$(git rev-parse --verify HEAD)
-# Check the release Git tag against GIT_SHA here when the project uses one.
+release_ref="refs/tags/$BUILD_VERSION"
+if git show-ref --verify --quiet "$release_ref"; then
+  [[ $(git rev-parse --verify "$release_ref^{commit}") == "$GIT_SHA" ]] \
+    || fail "Release tag $BUILD_VERSION points to a different commit"
+fi
 BUILD_HASH=$(git rev-parse --short=12 "$GIT_SHA")
 BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
 CI_RUN_ID=${BUILD_CI_RUN_ID:-${CI_RUN_ID:-local}}
@@ -399,9 +442,6 @@ fi
 
 # Adapt the Dockerfile, build context, and targets to the project.
 commit_tag="$BUILD_VERSION-$BUILD_HASH"
-tag_pattern='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'
-# Reject the literal value latest so :latest requires an explicit PUSH_TAGS=latest on a stable release.
-[[ $BUILD_VERSION != latest ]] || fail 'Use a release version for BUILD_VERSION'
 [[ $commit_tag =~ $tag_pattern ]] || fail "Invalid commit tag: $commit_tag"
 read -r -a custom_tags <<< "${PUSH_TAGS:-}"
 for tag in "${custom_tags[@]}"; do
@@ -428,33 +468,43 @@ image="$BUILD_APP_NAME:$commit_tag"
     --label "build.ci.run-id=$CI_RUN_ID" \
     -t "$image" -f ./Dockerfile .
 
-primary="docker.io/$BUILD_USERNAME/$BUILD_APP_NAME"
-destinations=("$primary")
-mirror_domain=${2:-${MIRROR_DOMAIN:-}}
-if [[ -n $mirror_domain && $mirror_domain != docker.io ]]; then
-  destinations+=("$mirror_domain/$BUILD_USERNAME/$BUILD_APP_NAME")
+registries=("$BUILD_REGISTRY")
+if [[ -n ${MIRROR_DOMAIN:-} && $MIRROR_DOMAIN != "$BUILD_REGISTRY" ]]; then
+  registries+=("$MIRROR_DOMAIN")
 fi
 
+published=()
 publish_status=0
-for destination in "${destinations[@]}"; do
+record_failure() {
+  publish_status=$1
+  printf '%s (exit %d)\n' "$2" "$1" >&2
+}
+
+for registry in "${registries[@]}"; do
   for tag in "${tags[@]}"; do
-    ref="$destination:$tag"
-    ref_status=0
-    if "$BUILDER_BIN" tag "$image" "$ref"; then
-      "$BUILDER_BIN" push "$ref" || ref_status=$?
-      if [[ $destination != "$primary" ]]; then
-        "$BUILDER_BIN" image rm "$ref" >/dev/null || ref_status=$?
-      fi
+    ref="$registry/$BUILD_USERNAME/$BUILD_APP_NAME:$tag"
+    "$BUILDER_BIN" tag "$image" "$ref" || {
+      record_failure "$?" "Failed to tag $ref"
+      continue
+    }
+    if "$BUILDER_BIN" push "$ref"; then
+      published+=("$ref")
     else
-      ref_status=$?
+      record_failure "$?" "Failed to push $ref"
     fi
-    if (( ref_status != 0 )); then
-      printf 'Publishing failed for %s (exit %d)\n' "$ref" "$ref_status" >&2
-      publish_status=$ref_status
-      break
+    if [[ $registry != "$BUILD_REGISTRY" ]]; then
+      "$BUILDER_BIN" image rm "$ref" >/dev/null \
+        || record_failure "$?" "Failed to remove temporary mirror tag $ref"
     fi
   done
 done
+
+if (( ${#published[@]} )); then
+  printf '\nPublished image tags\n'
+  printf '  %s\n' "${published[@]}" | LC_ALL=C sort -u
+else
+  printf '\nNo image tags were published.\n'
+fi
 exit "$publish_status"
 ```
 
@@ -491,6 +541,8 @@ Before considering a deployment complete:
 - Confirm `/livez` succeeds without making dependency calls and includes service identity, `ok`, `version`, `buildHash`, and correlation metadata.
 - Confirm `/readyz` checks every required dependency, returns HTTP 500 for a failed required check, and does not expose sensitive runtime details.
 - Confirm liveness remains HTTP 200 during a simulated external dependency outage while readiness becomes HTTP 500.
-- Confirm the publish script stops on a version mismatch. Check that Docker Hub and any configured mirror receive the version and commit tags plus the aliases in `PUSH_TAGS`. Verify that `latest` moves only when requested for a stable release.
-- Simulate a Docker Hub rejection and verify that the configured mirror receives its tags and the script exits nonzero.
+- Run `build.sh` from another directory with and without the root `.env`. Verify that `--version` overrides the caller's `BUILD_VERSION`, which overrides the file. Missing or mismatched versions must stop the build before any image operations.
+- Use a test registry other than Docker Hub. Check the version, commit and requested alias tags on the primary and optional mirror. Verify that `latest` moves only when requested for a stable release.
+- Simulate failures while tagging, pushing and removing a mirror tag. Verify that later tags and destinations are attempted, the summary lists only successful pushes, and the exit code is nonzero. Test the case where no push succeeds.
+- For monorepos, run a component alone and through the root. Verify that later independent components still run after a failure, that any monolith builds once, and that the root summary includes all successful pushes.
 - Check that the mirror hostname stays out of the running container's environment and the image config, history, and layers. Verify that the publishing host has removed its temporary mirror tags.
